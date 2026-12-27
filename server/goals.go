@@ -16,7 +16,7 @@ import (
 // 단건(server.go:1194 → writeErr 409)·배치(task_control.go:298 → items[].error) 작업 제어
 // 응답으로만 사용자에게 노출된다. 오케스트레이터 경로(orchestration.go:343)는 action="pause"
 // 로 고정이라 재개 검증에 닿지 않으므로 두뇌 입력이 아니다. 용어는 task_control.go 의
-// 종료 상태·일시정지 문구와 맞춘다(resume=재개).
+// aligned with the terminal-state and pause wording (resume=재개).
 const (
 	errGoalResumeTerminal  = "종료된 작업은 재개할 수 없습니다"
 	errGoalResumeNotPaused = "일시정지된 작업만 재개할 수 있습니다"
@@ -28,14 +28,14 @@ type goalSpec struct {
 }
 
 // launchTask runs the shared post-creation sequence for a task created via ANY
-// path (HTTP createTask 或 orchestration spawn_task),避免两处复制粘贴:
-//  1. seed 根资产,喂给事件驱动 loop;
-//  2. 可选种子意图,worker 免等首轮 planner 直接开跑;
-//  3. 后台异步做目标分解(发「0차 목표 분해」round + LLM 分解步骤 + 逐条 goal,页面可见),
-//     分解完再 engine.Run —— 引擎在 goal 节点就绪后才启动,避免 planner 抢在 goal 之前跑的竞态。
+// path (HTTP createTask or orchestration spawn_task), avoiding copy-paste in two places:
+//  1. seed the root asset, feeding the event-driven loop;
+//  2. optional seed intent, so the worker starts right away without waiting for the first planner round;
+//  3. background asynchronous goal decomposition (emits a "0th goal decomposition" round + LLM decomposition steps + per-goal entries, visible on the page),
+//     then engine.Run after decomposition — the engine starts only once goal nodes are ready, avoiding a race where the planner runs before the goals.
 //
-// 异步(goroutine)所以调用方立即返回,两条路径行为一致:秒建任务、后台拆目标。
-// 표시 전용 활동 요약(작업 단위·node_id 없음·전사에만 노출·되먹임 경로 미접촉).
+// It runs asynchronously (goroutine), so the caller returns immediately; both paths behave the same: the task is created in seconds and goals are split in the background.
+// Display-only activity summary (per-work, no node_id; exposed only in the transcript; no feedback path).
 // 초기 목표 분해 라운드와 동시 실행 대기열 상태 안내다. 한국어화해도 두뇌 입력
 // (BRIEF 경계 #1)을 건드리지 않는다. 포맷 인자(%d)는 원형 보존. [[G132]]
 const (
@@ -197,8 +197,8 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 	// this ordering, its already-running worker loops can claim the newly-opened
 	// intent in the gap between status=running and queued=true.
 	if shouldQueue || wasTerminal || wasPaused || wasQueued {
-		s.engine.Pause(t.ID, agent.Causef("queued_for_admission", "任务等待运行准入",
-			"任务正在等待并发队列或准入状态提交，本次执行已停止；只有获得运行槽后才会重新领取意图"))
+		s.engine.Pause(t.ID, agent.Causef("queued_for_admission", "task waiting for run admission",
+			"the task is waiting in the concurrency queue or for admission status; this run has stopped and intents are claimed again only after a run slot is granted"))
 	}
 
 	status := lifecycle.Status
@@ -286,8 +286,8 @@ func (s *Server) reconcileConcurrency() {
 				continue
 			}
 			mode := s.resumeAdmissionMode(task)
-			s.engine.Pause(task.ID, agent.Causef("llm_unavailable_queued", "LLM 不可用，任务进入等待队列",
-				"任务当前无法解析可运行的 Planner/Worker LLM，已释放并发槽；配置恢复后按队列顺序继续"))
+			s.engine.Pause(task.ID, agent.Causef("llm_unavailable_queued", "LLM unavailable, task entered the wait queue",
+				"the task currently cannot resolve a runnable Planner/Worker LLM; its concurrency slot was released and it resumes in queue order once the config is restored"))
 			if err := s.m.EnqueueTask(task.ID, mode); err != nil {
 				s.engine.Resume(task)
 				log.Printf("[concurrency] task %s failed to enqueue because LLM is unavailable: %v", task.ID, err)
@@ -366,12 +366,12 @@ func (s *Server) reconcileConcurrency() {
 	}
 }
 
-// reviveTask 让一个已停下的任务重新跑起来:把终态(done/failed/timeout)拉回 running、
-// 解除暂停,并(重)启动引擎循环 + 唤醒。已在 running 且未暂停的任务:只剩 Run 里的一次
-// Notify,近乎无副作用。用于「主 agent set_goals 新增目标」和「重跑 blocked 意图」两处。
+// reviveTask restarts a stopped task: it moves a terminal state (done/failed/timeout) back to running,
+// clears the pause, and (re)starts the engine loop + wakes it. For a task already running and not paused, only one Notify inside Run remains, which is nearly side-effect free.
+// It is used in two places: "main agent set_goals adds a goal" and "rerun a blocked intent".
 //
-// 为什么必须显式复活:planner/worker 循环的终态门(engine.go)会吞掉普通 notify——光改
-// 图 + Notify 唤不醒已判完成的任务;重启后终态任务的 goroutine 也可能已不在,故还要 Run。
+// Why revival must be explicit: the terminal-state gate of the planner/worker loop (engine.go) swallows ordinary notifies — merely changing
+// the graph + Notify cannot wake a task already judged complete; after a restart the goroutine of a terminal task may also be gone, so Run is needed too.
 func (s *Server) reviveTask(t *Task) {
 	if t == nil {
 		return
